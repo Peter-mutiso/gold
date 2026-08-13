@@ -13,6 +13,12 @@
 # testing
 /coverage
 
+# playwright
+/test-results/
+/playwright-report/
+/playwright/.cache/
+/blob-report/
+
 # next.js
 /.next/
 /out/
@@ -30,8 +36,17 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
+# env files — never commit real values; .env.example is the one exception
+# and is intentionally un-ignored below so required variable *names* stay
+# documented in the repo.
 .env*
+!.env.example
+
+# local/embedded databases (this project uses hosted Postgres via
+# DATABASE_URL, but ignore defensively in case a local DB file ever shows up)
+*.sqlite
+*.sqlite3
+*.db
 
 # vercel
 .vercel
@@ -39,3 +54,5 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+/src/generated/prisma

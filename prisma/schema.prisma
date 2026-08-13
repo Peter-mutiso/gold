@@ -1,0 +1,571 @@
+// Gold Mining Investment Platform — MVP schema
+// NOTE: Mining packages, formulas, currencies, and deposit/withdrawal rules
+// are NOT finalized by the client. This schema stores those as admin-configurable
+// data (see MiningPackage.config, PlatformSetting) rather than hardcoded logic,
+// so real business rules can be plugged in later without a schema rewrite.
+//
+// Table names are mapped (@@map) to the snake_case names requested for the
+// platform's domain (users, profiles, mining_packages, ...); Prisma model
+// names stay PascalCase per Prisma convention.
+//
+// A handful of money columns (wallets.balance, deposits.amount,
+// withdrawals.amount/fee/netAmount, investments.amount/totalEarned,
+// earnings.amount) also carry a Postgres CHECK constraint enforcing
+// non-negativity, added by raw SQL in the migration that introduced them
+// (see migrations/20260814_security_audit_hardening). Prisma's schema DSL
+// has no first-class way to declare a CHECK constraint, so they're
+// invisible here — `prisma db pull` would show them, hand-editing this
+// file won't remove them. This is defense-in-depth: application code
+// already validates every amount before it reaches the database (see
+// validations/shared.ts's amountSchema), so these should never fire in
+// practice — they exist for the case where a future bug or a direct DB
+// write bypasses that layer.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Auth & Users
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum KycStatus {
+  NOT_SUBMITTED
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model User {
+  id            String     @id @default(cuid())
+  email         String     @unique
+  emailVerified DateTime?
+  passwordHash  String?
+  name          String?
+  image         String?
+  role          UserRole   @default(USER)
+  status        UserStatus @default(ACTIVE)
+  kycStatus     KycStatus  @default(NOT_SUBMITTED)
+
+  referralCode String  @unique @default(cuid())
+  referredById String?
+  referredBy   User?   @relation("Referrals", fields: [referredById], references: [id], onDelete: SetNull)
+  referrals    User[]  @relation("Referrals")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  profile             Profile?
+  accounts            Account[]
+  sessions            Session[]
+  wallets             Wallet[]
+  depositAddresses    DepositAddress[]
+  investments         Investment[]
+  transactions        Transaction[]
+  deposits            Deposit[]
+  withdrawals         Withdrawal[]
+  earnings            Earning[]
+  notifications       Notification[]
+  reviewedDeposits    Deposit[]        @relation("DepositReviewer")
+  reviewedWithdrawals Withdrawal[]     @relation("WithdrawalReviewer")
+  auditLogs           AuditLog[]
+
+  @@index([referredById])
+  @@index([role])
+  @@index([status])
+  @@index([kycStatus])
+  @@map("users")
+}
+
+// Standard Auth.js (NextAuth) Prisma adapter models
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@map("accounts")
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("sessions")
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+
+// Extended personal/KYC info, separate from auth-critical User fields.
+model Profile {
+  id          String    @id @default(cuid())
+  userId      String    @unique
+  phone       String?
+  country     String?
+  address     String?   @db.Text
+  dateOfBirth DateTime?
+  bio         String?   @db.Text
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("profiles")
+}
+
+// ---------------------------------------------------------------------------
+// Currencies & Wallets (demo balances only — no real transfers yet)
+// ---------------------------------------------------------------------------
+
+model SupportedCurrency {
+  id        String   @id @default(cuid())
+  symbol    String   @unique // e.g. "USDT", "BTC" — placeholder list until client confirms
+  name      String
+  isActive  Boolean  @default(false) // inactive by default until client approves
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("supported_currencies")
+}
+
+// A currency can settle on more than one chain (e.g. USDT on TRC20 vs
+// ERC20), each with its own address space and confirmation requirements —
+// modeled as its own admin-configurable row rather than a fixed enum.
+model CurrencyNetwork {
+  id               String  @id @default(cuid())
+  currencySymbol   String // SupportedCurrency.symbol
+  name             String // e.g. "TRC20", "ERC20", "Bitcoin"
+  isActive         Boolean @default(false)
+  minConfirmations Int     @default(1) // placeholder — not enforced by any real chain yet
+
+  // Admin-configurable withdrawal rules for this currency+network pair.
+  // Null min/max means unbounded. Fee is a flat amount, not a percentage —
+  // intentionally simple until the client approves a real fee model.
+  minWithdrawal Decimal? @db.Decimal(24, 8)
+  maxWithdrawal Decimal? @db.Decimal(24, 8)
+  withdrawalFee Decimal  @default(0) @db.Decimal(24, 8)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([currencySymbol, name])
+  @@map("currency_networks")
+}
+
+// A user's standing deposit address for a currency+network pair — generated
+// once via cryptoService and reused, rather than minted fresh per request.
+model DepositAddress {
+  id        String   @id @default(cuid())
+  userId    String
+  currency  String
+  network   String
+  address   String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, currency, network])
+  @@map("deposit_addresses")
+}
+
+model Wallet {
+  id        String   @id @default(cuid())
+  userId    String
+  currency  String // SupportedCurrency.symbol
+  balance   Decimal  @default(0) @db.Decimal(24, 8) // DEMO balance, not real funds
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, currency])
+  @@index([currency])
+  @@map("wallets")
+}
+
+// ---------------------------------------------------------------------------
+// Mining Packages & Investments
+// ---------------------------------------------------------------------------
+
+// The calculation strategy the earnings engine uses for a package. NONE is
+// the default and safe state: the engine computes 0 and credits nothing
+// until an admin deliberately opts a package into a method. See
+// earningsProvider.ts for what each method actually computes.
+enum EarningMethod {
+  NONE
+  FIXED
+  PERCENTAGE
+  DURATION_BASED
+  PRODUCTION_BASED
+}
+
+// How often the engine considers a package "due" for a calculation cycle.
+// Purely a period-boundary concept (see computeEarningPeriod in
+// earningService.ts) — it does not itself schedule or trigger anything.
+enum EarningSchedule {
+  DAILY
+  WEEKLY
+  MONTHLY
+  END_OF_TERM
+}
+
+model MiningPackage {
+  id           String  @id @default(cuid())
+  name         String
+  slug         String  @unique
+  description  String? @db.Text
+  minAmount    Decimal @db.Decimal(24, 8)
+  maxAmount    Decimal @db.Decimal(24, 8)
+  durationDays Int
+  currency     String // SupportedCurrency.symbol
+
+  // --- Earnings engine configuration ---------------------------------
+  // All of the below are placeholders the demo provider reads — none
+  // represent a client-approved formula. See earningsProvider.ts.
+  earningMethod   EarningMethod   @default(NONE)
+  earningSchedule EarningSchedule @default(DAILY)
+
+  // FIXED method: flat amount credited per cycle.
+  fixedEarningAmount Decimal? @db.Decimal(24, 8)
+
+  // PERCENTAGE method: percentage of the invested amount credited per
+  // cycle. Intentionally nullable and untrusted for calculations until
+  // the client approves real terms.
+  dailyReturnRate Decimal? @db.Decimal(8, 4)
+
+  // Free-text mining power / hashrate (e.g. "150 TH/s") — not required by
+  // the current business model, kept as a nullable display-only field in
+  // case a future package type needs to advertise it.
+  hashratePower String?
+
+  // Free-form placeholder for any other terms not yet modeled as a typed
+  // column, so business rules can change without a migration. Also where
+  // DURATION_BASED reads its demo `totalTargetAmount` and where a future
+  // PRODUCTION_BASED integration would keep feed/telemetry parameters.
+  // e.g. { "note": "Not final — placeholder only" }
+  config Json @default("{}")
+
+  imageUrl String? // optional card/detail illustration — no file upload yet, URL only
+
+  isActive   Boolean @default(false) // off by default until client approves
+  isDemo     Boolean @default(true) // marks package as demo/mock in the UI
+  isArchived Boolean @default(false) // soft-delete: hidden everywhere, no new investments, kept for history
+  featured   Boolean @default(false)
+  sortOrder  Int     @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  investments Investment[]
+
+  @@index([isActive])
+  @@map("mining_packages")
+}
+
+enum InvestmentStatus {
+  ACTIVE
+  COMPLETED
+  CANCELLED
+}
+
+model Investment {
+  id           String           @id @default(cuid())
+  userId       String
+  packageId    String
+  amount       Decimal          @db.Decimal(24, 8)
+  currency     String
+  status       InvestmentStatus @default(ACTIVE)
+  currentValue Decimal?         @db.Decimal(24, 8) // DEMO valuation only
+  totalEarned  Decimal          @default(0) @db.Decimal(24, 8)
+  startDate    DateTime         @default(now())
+  endDate      DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  package      MiningPackage @relation(fields: [packageId], references: [id], onDelete: Restrict)
+  transactions Transaction[]
+  earnings     Earning[]
+
+  @@index([userId])
+  @@index([packageId])
+  @@index([status])
+  @@map("investments")
+}
+
+// Individual earning credit events against an investment — an append-only
+// ledger. Written either by an admin's manual demo credit (method
+// "MANUAL", periodStart/periodEnd null) or by the earnings engine running
+// a package's configured EarningMethod for one schedule period. There is
+// deliberately no update/delete path: a correction is a new row, never a
+// mutation of history.
+model Earning {
+  id           String   @id @default(cuid())
+  userId       String
+  investmentId String
+  amount       Decimal  @db.Decimal(24, 8)
+  currency     String
+  note         String?
+  createdAt    DateTime @default(now())
+
+  // Which EarningMethod produced this row ("MANUAL" for an admin's
+  // free-typed demo credit). Kept as a string, not the EarningMethod enum,
+  // so "MANUAL" doesn't have to live in a schema-config enum meant for
+  // package calculation strategy.
+  method String @default("MANUAL")
+
+  // The schedule period this row covers. Null for manual credits. The
+  // (investmentId, periodStart) unique constraint below is what stops the
+  // engine from double-crediting the same period — see runEarningsForInvestment.
+  periodStart DateTime?
+  periodEnd   DateTime?
+
+  // Always true until the client approves a real formula and a real
+  // provider replaces DemoEarningsProvider — see earningsProvider.ts.
+  isDemo Boolean @default(true)
+
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  investment Investment @relation(fields: [investmentId], references: [id], onDelete: Cascade)
+
+  @@unique([investmentId, periodStart])
+  @@index([userId])
+  @@index([investmentId])
+  @@map("earnings")
+}
+
+// ---------------------------------------------------------------------------
+// Transactions, Deposits & Withdrawals (mock — no real crypto movement)
+// ---------------------------------------------------------------------------
+
+enum TransactionType {
+  DEPOSIT
+  WITHDRAWAL
+  INVESTMENT
+  EARNING
+  ADJUSTMENT
+  REFERRAL_BONUS
+}
+
+enum TransactionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  COMPLETED
+}
+
+model Transaction {
+  id                  String            @id @default(cuid())
+  userId              String
+  type                TransactionType
+  amount              Decimal           @db.Decimal(24, 8)
+  currency            String
+  status              TransactionStatus @default(PENDING)
+  relatedInvestmentId String?
+  relatedDepositId    String?
+  relatedWithdrawalId String?
+  note                String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user              User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  relatedInvestment Investment? @relation(fields: [relatedInvestmentId], references: [id], onDelete: SetNull)
+  relatedDeposit    Deposit?    @relation(fields: [relatedDepositId], references: [id], onDelete: SetNull)
+  relatedWithdrawal Withdrawal? @relation(fields: [relatedWithdrawalId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([type])
+  @@index([status])
+  @@index([createdAt])
+  @@map("transactions")
+}
+
+// Distinct from WithdrawalStatus because a deposit's lifecycle mirrors what
+// a real chain integration would eventually report: seen but unconfirmed,
+// confirming, then settled. Today every transition is admin-driven (see
+// depositService) — no real chain is queried — but the shape is ready for
+// that later.
+enum DepositStatus {
+  PENDING
+  CONFIRMING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+model Deposit {
+  id             String        @id @default(cuid())
+  userId         String
+  amount         Decimal       @db.Decimal(24, 8)
+  currency       String
+  network        String? // CurrencyNetwork.name at time of request
+  depositAddress String? // mock address from cryptoService — not a real chain address
+  txHash         String? // user-submitted reference — not verified on-chain in this MVP
+  confirmations  Int           @default(0) // always 0 until a real provider is wired in
+  proofReference String? // free-text note, e.g. a receipt reference
+  status         DepositStatus @default(PENDING)
+  reviewedById   String?
+  reviewedAt     DateTime?
+  adminNote      String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  reviewedBy   User?         @relation("DepositReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  transactions Transaction[]
+
+  // A real chain tx hash identifies exactly one transaction — it must
+  // never be creditable twice, whether that's the same user resubmitting
+  // or an attacker replaying a hash lifted from a public block explorer.
+  // Multiple NULLs are allowed (Postgres treats them as distinct), so
+  // proof-only submissions without a hash yet are unaffected.
+  @@unique([txHash])
+  @@index([userId])
+  @@index([status])
+  @@map("deposits")
+}
+
+// Mirrors what a real payout provider would eventually report — every
+// transition here is admin-driven for now (see withdrawalService), no real
+// send ever happens (see cryptoService.sendWithdrawal).
+enum WithdrawalStatus {
+  PENDING
+  APPROVED
+  PROCESSING
+  COMPLETED
+  REJECTED
+  FAILED
+  CANCELLED
+}
+
+model Withdrawal {
+  id                 String           @id @default(cuid())
+  userId             String
+  amount             Decimal          @db.Decimal(24, 8) // gross amount held from the wallet
+  fee                Decimal          @default(0) @db.Decimal(24, 8) // snapshot of CurrencyNetwork.withdrawalFee at request time
+  netAmount          Decimal          @db.Decimal(24, 8) // amount - fee; what the user would actually receive
+  currency           String
+  network            String? // CurrencyNetwork.name at time of request
+  destinationAddress String? // placeholder text field, not validated against any chain
+  txHash             String? // admin-entered mock payout reference — not a real chain transaction
+  status             WithdrawalStatus @default(PENDING)
+  reviewedById       String?
+  reviewedAt         DateTime?
+  adminNote          String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  reviewedBy   User?         @relation("WithdrawalReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  transactions Transaction[]
+
+  // Same reasoning as Deposit.txHash — a payout reference (mock today,
+  // real eventually) must never be attributed to two different payouts.
+  @@unique([txHash])
+  @@index([userId])
+  @@index([status])
+  @@map("withdrawals")
+}
+
+// ---------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------
+
+enum NotificationType {
+  GENERAL
+  DEPOSIT
+  WITHDRAWAL
+  INVESTMENT
+  EARNING
+  KYC
+  SYSTEM
+}
+
+model Notification {
+  id        String           @id @default(cuid())
+  userId    String
+  type      NotificationType @default(GENERAL)
+  title     String
+  message   String           @db.Text
+  isRead    Boolean          @default(false)
+  metadata  Json?
+  createdAt DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead])
+  @@index([type])
+  @@index([createdAt])
+  @@map("notifications")
+}
+
+// ---------------------------------------------------------------------------
+// Platform configuration & audit trail
+// ---------------------------------------------------------------------------
+
+model PlatformSetting {
+  key         String   @id
+  value       Json
+  description String?
+  updatedAt   DateTime @updatedAt
+
+  @@map("platform_settings")
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  action     String
+  targetType String?
+  targetId   String?
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([actorId])
+  @@index([targetType, targetId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
